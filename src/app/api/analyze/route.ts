@@ -1,237 +1,119 @@
+// src/app/api/analyze/route.ts
 import { NextResponse } from "next/server";
 
-/** Strip ```json ... ``` fences if the model wraps its JSON */
-function stripCodeFences(s: string) {
-  return s
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-}
+/**
+ * Very small demo analyzer:
+ * - Looks for a few keywords in OCR text
+ * - Emits red flags, healthy swaps, meal plan
+ * - Emits simple macros (with numbers that let the UI show something)
+ *
+ * Replace this later with your model call if you want!
+ */
+function analyze(ocrText: string, profile: any) {
+  const text = (ocrText || "").toLowerCase();
+  const has = (w: string) => text.includes(w.toLowerCase());
 
-type Normalized = {
-  red_flags: { title: string; detail?: string }[];
-  budget_swaps: string[];
-  meal_plan: { name: string; uses: string[] }[];
-  nutrients: { name: string; amount: string }[];
-  macros: {
-    calories?: string | number;
-    protein_g?: string | number;
-    carbs_g?: string | number;
-    fat_g?: string | number;
-    fiber_g?: string | number;
-    sugar_g?: string | number;
-    sodium_mg?: string | number;
-  };
-};
+  // --- Red flags (simple demo) ---
+  const red_flags: Array<{ title: string; detail?: string }> = [];
 
-/** Ensure the object has all keys we expect */
-function normalize(result: any): Normalized {
-  const out: Normalized = {
-    red_flags: [],
-    budget_swaps: [],
-    meal_plan: [],
-    nutrients: [],
-    macros: {},
-  };
-
-  // red_flags
-  if (Array.isArray(result?.red_flags)) {
-    out.red_flags = result.red_flags
-      .map((r: any) => ({
-        title: String(r?.title ?? r?.reason ?? "Issue"),
-        detail: r?.detail ? String(r.detail) : undefined,
-      }))
-      .filter((r) => r.title);
+  const allergies = (profile?.allergies || []).map((a: string) => a.toLowerCase());
+  if (allergies.includes("peanut") && (has("peanut") || has("peanut butter"))) {
+    red_flags.push({
+      title: "Allergy Alert: Peanut",
+      detail: "Detected peanut/peanut-butter while profile lists peanut allergy.",
+    });
   }
 
-  // budget_swaps
-  if (Array.isArray(result?.budget_swaps)) {
-    out.budget_swaps = result.budget_swaps.map((s: any) => String(s)).filter(Boolean);
+  if (has("bagel") || has("cream cheese") || has("cream")) {
+    red_flags.push({
+      title: "High Sodium Risk",
+      detail: "Bagels and cream cheese are often high in sodium.",
+    });
   }
 
-  // meal_plan
-  if (Array.isArray(result?.meal_plan)) {
-    out.meal_plan = result.meal_plan
-      .map((m: any) => ({
-        name: String(m?.name ?? m),
-        uses: Array.isArray(m?.uses) ? m.uses.map((u: any) => String(u)) : [],
-      }))
-      .filter((m) => m.name);
+  // --- Healthy swaps (string format "A → B") ---
+  const healthy_swaps: string[] = [];
+  if (has("bagel")) healthy_swaps.push("Plain bagel → Whole-wheat toast");
+  if (has("cream")) healthy_swaps.push("Heavy cream → Low-fat milk");
+
+  // --- Meal plan (quick demo ideas) ---
+  const meal_plan: Array<{ name: string; uses: string[] }> = [];
+  if (has("yogurt") || has("cream")) {
+    meal_plan.push({
+      name: "Yogurt + Fruit Bowl",
+      uses: ["yogurt", "fresh fruit", "nuts/granola (optional)"],
+    });
+  }
+  if (has("bagel")) {
+    meal_plan.push({
+      name: "Whole-wheat toast with avocado",
+      uses: ["whole-wheat bread", "avocado", "egg (optional)"],
+    });
   }
 
-  // nutrients
-  if (Array.isArray(result?.nutrients)) {
-    out.nutrients = result.nutrients
-      .map((n: any) => ({
-        name: String(n?.name ?? ""),
-        amount: String(n?.amount ?? ""),
-      }))
-      .filter((n) => n.name);
+  /**
+   * --- Macros ---
+   * Demo numbers so the UI shows units + %DV.
+   * You can change these or compute from a nutrition DB later.
+   */
+  const macros: {
+    calories?: number;
+    protein_g?: number;
+    carbs_g?: number;
+    fat_g?: number;
+    fiber_g?: number;
+    sugar_g?: number;
+    sodium_mg?: number;
+    calcium_mg?: number;
+  } = {};
+
+  // If the text mentions “cream” assume these sample values (bagel + cream vibe)
+  if (has("cream") || has("bagel")) {
+    macros.calories = 245;
+    macros.fat_g = 5;
+    macros.carbs_g = 48;
+    macros.protein_g = 9;
+    macros.fiber_g = 2;
+    macros.sugar_g = 6;
+    macros.sodium_mg = 430;
+    macros.calcium_mg = 20;
   }
 
-  // macros (accept many aliases; normalize)
-  const mac = result?.macros ?? {};
-  const pick = (keys: string[]) =>
-    keys.map((k) => mac?.[k]).find((v: any) => v !== undefined && v !== null);
-
-  out.macros = {
-    calories: pick(["calories", "kcal", "energy_kcal"]),
-    protein_g: pick(["protein_g", "protein", "proteinGrams"]),
-    carbs_g: pick(["carbs_g", "carbohydrates_g", "carbs", "carbohydrates"]),
-    fat_g: pick(["fat_g", "total_fat_g", "fat"]),
-    fiber_g: pick(["fiber_g", "fiber"]),
-    sugar_g: pick(["sugar_g", "sugars_g", "sugar"]),
-    sodium_mg: pick(["sodium_mg", "sodium"]),
-  };
-
-  // stringify numbers consistently
-  Object.keys(out.macros).forEach((k) => {
-    const val: any = (out.macros as any)[k];
-    if (val !== undefined && val !== null && typeof val !== "string") {
-      (out.macros as any)[k] = String(val);
-    }
-  });
-
-  return out;
+  return { red_flags, healthy_swaps, meal_plan, macros };
 }
 
 export async function POST(req: Request) {
   try {
     const form = await req.formData();
+    const text = String(form.get("text") ?? "").trim();
 
-    // Text from client-side OCR (required)
-    const providedText = (form.get("text") as string | null)?.trim() || "";
-    if (!providedText) {
-      return NextResponse.json(
-        {
-          error:
-            "No 'text' provided. This endpoint expects extracted label/receipt text (OCR runs in the browser).",
-        },
-        { status: 422 }
-      );
+    let profile: any;
+    try {
+      profile = JSON.parse(String(form.get("profile") ?? "{}"));
+    } catch {
+      profile = {};
     }
 
-    // Optional overrides
-    const provider = (form.get("provider") as string) || "openrouter";
-    const modelFromForm = (form.get("model") as string) || "";
-    const profileFromForm = (form.get("profile") as string) || "";
-
-    // Profile: form value wins, otherwise default
-    const profileRaw =
-      profileFromForm ||
-      '{"meds":["atorvastatin"],"allergies":["peanut"],"goals":["low-sodium"]}';
-
-    if (provider !== "openrouter") {
+    if (!text) {
       return NextResponse.json(
-        { error: "Only provider=openrouter is enabled in this build." },
+        { error: "Missing OCR text. The client must send 'text' from Tesseract." },
         { status: 400 }
       );
     }
 
-    // OpenRouter config
-    const base = (process.env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1").replace(
-      /\/$/,
-      ""
-    );
-    const endpoint = `${base}/chat/completions`;
-    const model = modelFromForm || "gpt-4o-mini"; // good default
-
-    const systemPrompt = `
-You are a nutrition and ingredients analyst.
-Return ONLY JSON (no prose). Schema:
-{
-  "red_flags": [{"title": "string", "detail": "string"}],
-  "budget_swaps": ["string"],
-  "meal_plan": [{"name":"string", "uses":["string"]}],
-  "nutrients": [{"name":"string","amount":"string"}],
-  "macros": {
-    "calories": "string|number",
-    "protein_g": "string|number",
-    "carbs_g": "string|number",
-    "fat_g": "string|number",
-    "fiber_g": "string|number",
-    "sugar_g": "string|number",
-    "sodium_mg": "string|number"
-  }
-}
-Rules:
-- Ground all findings in the provided text (ingredients/receipt). Do NOT invent items.
-- If exact numbers are unavailable, provide reasonable estimates and mark them clearly (e.g., "~12 g").
-- Consider the user's profile (meds, allergies, goals) for flags.
-- Keep items concise and useful.
-`;
-
-    const userPrompt = `Extracted text:\n${providedText}\n\nUser profile (JSON):\n${profileRaw}\n\nReturn ONLY the JSON object described in the schema.`;
-
-    const openrouterRes = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://localhost:3001",
-        "X-Title": "Receipt Relief (dev)",
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-        temperature: 0.2,
-      }),
-    });
-
-    const bodyText = await openrouterRes.text();
-    let data: any;
-    try {
-      data = JSON.parse(bodyText);
-    } catch {
-      throw new Error(
-        `OpenRouter returned non-JSON (${openrouterRes.status} ${openrouterRes.statusText})`
-      );
-    }
-
-    if (!openrouterRes.ok) {
-      throw new Error(
-        data?.error?.message || data?.error || `OpenRouter error ${openrouterRes.status}`
-      );
-    }
-
-    // Model content may be a JSON string (possibly wrapped in code fences)
-    let content = data?.choices?.[0]?.message?.content ?? "{}";
-    if (typeof content === "string") {
-      content = stripCodeFences(content);
-      try {
-        content = JSON.parse(content);
-      } catch {
-        // return empty normalized analysis but include raw for debugging
-        return NextResponse.json({
-          provider,
-          model,
-          profile: JSON.parse(profileRaw),
-          ocr_preview: providedText.slice(0, 1000),
-          analysis: normalize({}), // empty
-          raw: data?.choices?.[0]?.message?.content,
-          note: "Model did not return valid JSON; returned normalized empty analysis.",
-        });
-      }
-    }
-
-    const normalized = normalize(content);
+    const analysis = analyze(text, profile);
 
     return NextResponse.json({
-      provider,
-      model,
-      profile: JSON.parse(profileRaw),
-      ocr_preview: providedText.slice(0, 1000),
-      analysis: normalized,
+      ocr_preview: text.slice(0, 2000),
+      analysis, // { red_flags, healthy_swaps, meal_plan, macros }
     });
   } catch (err: any) {
-    console.error("Error in /api/analyze:", err);
     return NextResponse.json(
-      { error: err?.message || "Internal server error" },
+      { error: err?.message ?? "Internal server error" },
       { status: 500 }
     );
   }
 }
+
+
+
